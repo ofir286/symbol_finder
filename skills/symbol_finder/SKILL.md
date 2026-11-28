@@ -92,11 +92,17 @@ Output `Struct.field: 0x<offset>` or `Struct.field: not found`. Matches the firs
 [dependencies]
 symbol_finder = { git = "https://github.com/ofir286/symbol_finder" }
 ```
-Entry points (crate root): `pdb_identity_from_pe`, `collect_pe_files`, `ensure_cached_pdb(&PdbIdentity, &Path)`, `resolve_rva(&Path, rva, Some(prefix))`, `find_symbol_info`, `get_field_offset`, `find_symbol_by_rva`, `module_prefix_from_path`, `set_cache_root` (first call wins), `prefetch_pdbs` / `prefetch_identities` / `prefetch_pdbs_with_timeout` (parallel, max `min(available_parallelism, 8)` threads, return `PrefetchReport`). Pattern:
+Entry points (crate root): `pdb_identity_from_pe`, `pe_size_of_image(&Path) -> Result<u32, PeError>` (PE `SizeOfImage`, also `pe_size_of_image_from_bytes`), `collect_pe_files`, `ensure_cached_pdb(&PdbIdentity, &Path)`, `resolve_rva(&Path, rva, Some(prefix))`, `find_symbol_info`, `get_field_offset`, `find_symbol_by_rva` (re-reads the PDB per call), `SymbolTable` (`SymbolTable::load(&Path)` once, then `lookup(rva) -> Option<SymbolAtRva>` by binary search, same selection rules as `find_symbol_by_rva`; use for many addresses in one module), `module_prefix_from_path`, `set_cache_root` (first call wins), `prefetch_pdbs` / `prefetch_identities` / `prefetch_pdbs_with_timeout` (parallel, max `min(available_parallelism, 8)` threads, return `PrefetchReport`). Pattern:
 ```rust
 let identity = pdb_identity_from_pe(Path::new(r"C:\Windows\System32\lsasrv.dll"))?;
 let pdb = ensure_cached_pdb(&identity, &PathBuf::from("cache"))?;
 let name = resolve_rva(&pdb, 0x17cf90, Some(&module_prefix_from_path("lsasrv.dll")))?;
+```
+Many addresses in one module (load once, then in-memory lookups):
+```rust
+let size = pe_size_of_image(Path::new(r"C:\Windows\System32\lsasrv.dll"))?; // module = base..base + size
+let table = SymbolTable::load(&pdb)?;
+let hit = table.lookup(0x17cf90); // Option<SymbolAtRva { name, rva, displacement, kind }>
 ```
 
 ## Troubleshooting

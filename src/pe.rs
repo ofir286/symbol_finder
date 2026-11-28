@@ -1,6 +1,7 @@
 use crate::cache::msdl_signature;
 use crate::types::{Guid, PdbIdentity};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
@@ -8,6 +9,13 @@ const RSDS_SIGNATURE: u32 = 0x5344_5352; // 'RSDS'
 const DEBUG_DIRECTORY_INDEX: usize = 6;
 const DEBUG_ENTRY_SIZE: usize = 28;
 const SECTION_HEADER_SIZE: usize = 40;
+/// Number of leading bytes read to locate the PE optional header.
+const HEADER_PROBE_BYTES: u64 = 64 * 1024;
+const FILE_HEADER_SIZE: usize = 20;
+const OPTIONAL_MAGIC_PE32: u16 = 0x10B;
+const OPTIONAL_MAGIC_PE32_PLUS: u16 = 0x20B;
+/// `SizeOfImage` sits at the same offset in the PE32 and PE32+ optional headers.
+const SIZE_OF_IMAGE_OFFSET: usize = 56;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeError {
@@ -24,6 +32,57 @@ pub enum PeError {
 pub fn pdb_identity_from_pe(path: &Path) -> Result<PdbIdentity, PeError> {
     let data = fs::read(path).map_err(PeError::Io)?;
     parse_pdb_identity(&data)
+}
+
+/// `SizeOfImage` (the size the loader maps the image at) of a PE32 or PE32+ file.
+///
+/// The on-disk file length is not the mapped size (sections are aligned and `.bss`-style
+/// sections have no file data), so it must not be used as a module size for address
+/// containment. Only the first 64 KiB of the file are read; a header that does not fit in
+/// them (an `e_lfanew` beyond that) is reported as invalid. A zero `SizeOfImage` is invalid.
+pub fn pe_size_of_image(path: &Path) -> Result<u32, PeError> {
+    let mut header = Vec::new();
+    fs::File::open(path)?
+        .take(HEADER_PROBE_BYTES)
+        .read_to_end(&mut header)?;
+    pe_size_of_image_from_bytes(&header)
+}
+
+/// [`pe_size_of_image`] on bytes already in memory (the start of a PE file; the DOS header,
+/// NT headers and optional header must be included). Every read is bounds-checked.
+pub fn pe_size_of_image_from_bytes(data: &[u8]) -> Result<u32, PeError> {
+    if data.len() < 0x40 {
+        return Err(PeError::Invalid("file too small"));
+    }
+    if data[0] != b'M' || data[1] != b'Z' {
+        return Err(PeError::Invalid("missing DOS header"));
+    }
+
+    let e_lfanew = read_u32(data, 0x3C)? as usize;
+    let nt_end = e_lfanew
+        .checked_add(4)
+        .ok_or(PeError::Invalid("invalid e_lfanew"))?;
+    match data.get(e_lfanew..nt_end) {
+        Some(signature) if signature == b"PE\0\0" => {}
+        Some(_) => return Err(PeError::Invalid("missing PE signature")),
+        None => return Err(PeError::Invalid("invalid e_lfanew")),
+    }
+
+    let optional_offset = nt_end
+        .checked_add(FILE_HEADER_SIZE)
+        .ok_or(PeError::Invalid("invalid e_lfanew"))?;
+    match read_u16(data, optional_offset)? {
+        OPTIONAL_MAGIC_PE32 | OPTIONAL_MAGIC_PE32_PLUS => {}
+        _ => return Err(PeError::Invalid("unsupported PE magic")),
+    }
+
+    let size_offset = optional_offset
+        .checked_add(SIZE_OF_IMAGE_OFFSET)
+        .ok_or(PeError::Invalid("invalid e_lfanew"))?;
+    match read_u32(data, size_offset)? {
+        0 => Err(PeError::Invalid("zero SizeOfImage")),
+        size => Ok(size),
+    }
 }
 
 /// Expand PE inputs: files are kept as given (any extension); directories are
@@ -544,5 +603,118 @@ mod tests {
         assert!(errors.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn with_size_of_image(mut img: Vec<u8>, size: u32) -> Vec<u8> {
+        let at = 0x40 + 4 + 20 + SIZE_OF_IMAGE_OFFSET;
+        img[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn size_of_image_reads_pe32_and_pe32_plus() {
+        for (plus, size) in [(true, 0x1A_2000u32), (false, 0x4000)] {
+            let img = with_size_of_image(build_pe(plus, &[]), size);
+            assert_eq!(pe_size_of_image_from_bytes(&img).unwrap(), size);
+        }
+    }
+
+    #[test]
+    fn size_of_image_rejects_malformed_headers() {
+        for data in [&b""[..], &b"MZ"[..]] {
+            assert!(matches!(
+                pe_size_of_image_from_bytes(data),
+                Err(PeError::Invalid(_))
+            ));
+        }
+
+        let good = with_size_of_image(build_pe(true, &[]), 0x1000);
+
+        let mut bad_dos = good.clone();
+        bad_dos[0] = b'X';
+        assert!(matches!(
+            pe_size_of_image_from_bytes(&bad_dos),
+            Err(PeError::Invalid("missing DOS header"))
+        ));
+
+        let mut bad_sig = good.clone();
+        bad_sig[0x40] = b'X';
+        assert!(matches!(
+            pe_size_of_image_from_bytes(&bad_sig),
+            Err(PeError::Invalid("missing PE signature"))
+        ));
+
+        // ROM images have no PE32/PE32+ optional header.
+        let mut rom = good.clone();
+        rom[0x58..0x5A].copy_from_slice(&0x107u16.to_le_bytes());
+        assert!(matches!(
+            pe_size_of_image_from_bytes(&rom),
+            Err(PeError::Invalid("unsupported PE magic"))
+        ));
+
+        assert!(matches!(
+            pe_size_of_image_from_bytes(&with_size_of_image(good, 0)),
+            Err(PeError::Invalid("zero SizeOfImage"))
+        ));
+    }
+
+    #[test]
+    fn size_of_image_rejects_truncated_and_out_of_range_headers() {
+        let img = with_size_of_image(build_pe(false, &[]), 0x1000);
+        let size_end = 0x40 + 4 + 20 + SIZE_OF_IMAGE_OFFSET + 4;
+        for len in 0..size_end {
+            assert!(
+                pe_size_of_image_from_bytes(&img[..len]).is_err(),
+                "truncated to {len} bytes"
+            );
+        }
+        assert_eq!(
+            pe_size_of_image_from_bytes(&img[..size_end]).unwrap(),
+            0x1000
+        );
+
+        let mut far = img;
+        far[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            pe_size_of_image_from_bytes(&far),
+            Err(PeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn size_of_image_reads_a_file_and_reports_missing_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("symbol_finder_pe_size_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("image.dll");
+        fs::write(&path, with_size_of_image(build_pe(true, &[]), 0x7000)).unwrap();
+        assert_eq!(pe_size_of_image(&path).unwrap(), 0x7000);
+
+        fs::write(dir.join("junk.dll"), b"not a pe").unwrap();
+        assert!(matches!(
+            pe_size_of_image(&dir.join("junk.dll")),
+            Err(PeError::Invalid(_))
+        ));
+        assert!(matches!(
+            pe_size_of_image(&dir.join("missing.dll")),
+            Err(PeError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_of_image_of_system32_kernel32_when_present() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let path = Path::new(&system_root)
+            .join("System32")
+            .join("kernel32.dll");
+        if !cfg!(windows) || !path.exists() {
+            eprintln!("skipped: {} not available on this host", path.display());
+            return;
+        }
+        assert!(pe_size_of_image(&path).expect("kernel32 has a PE header") > 0x1000);
     }
 }

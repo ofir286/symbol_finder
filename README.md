@@ -202,6 +202,9 @@ Main entry points (all re-exported from the crate root):
 | `prefetch_pdbs`, `prefetch_identities`, `prefetch_pdbs_with_timeout` | Download the distinct PDBs of many modules in parallel (at most `min(available_parallelism, 8)` worker threads) and return a `PrefetchReport` (`downloaded`, `already_cached`, `failed`, `failures`). The timeout variant returns a report with one failure if the deadline passes; the worker threads are not cancelled. |
 | `resolve_rva(&Path, rva, module_prefix) -> Result<Option<String>, _>` | Reverse lookup returning `module!name+0xdisp`. |
 | `find_symbol_by_rva`, `format_symbol_at_rva` | Same as above in two steps (`SymbolAtRva` is in `types`). |
+| `SymbolTable` (`symbols` module) | Every public, procedure and data symbol of one PDB, read once and answered with a binary search. `SymbolTable::load(&Path) -> pdb::Result<SymbolTable>` parses the PDB; `lookup(&self, rva: u32) -> Option<SymbolAtRva>` is O(log n) and applies exactly the selection rules of `find_symbol_by_rva` (both share one implementation); `len()`, `is_empty()` and `image_end()` (exclusive end of the mapped image, 1 GiB when the PDB has no section headers) describe the table. Use it instead of `find_symbol_by_rva` / `resolve_rva` when resolving many addresses of the same module, since those reopen and walk the PDB on every call. The table is immutable, so it can be shared between threads behind an `Arc`. |
+| `pe_size_of_image(&Path) -> Result<u32, PeError>`, `pe_size_of_image_from_bytes(&[u8]) -> Result<u32, PeError>` | `SizeOfImage` (the mapped size, not the file length) of a PE32/PE32+ file, bounds-checked. Only the first 64 KiB of the file are read; truncated or malformed headers and a zero size return `PeError::Invalid`, unreadable files `PeError::Io`. |
+| `SymbolAtRva`, `SymbolKindRank` | Result of a reverse lookup (`name`, `rva`, `displacement`, `kind`) and the record kind used for tie-breaking (`Public < Procedure < Data`). |
 | `find_symbol_info`, `get_field_offset` | Symbol RVA/type and struct field offset from a PDB file. |
 | `load_result_cache`, `save_result_cache`, `find_cached_symbol`, `find_cached_field_offset`, `upsert_cached_symbol` | The `results.json` cache. |
 | `print_symbol`, `print_field`, `print_symbol_at_rva`, `parse_rva_arg`, `format_symbol`, `format_field`, `format_symbol_at_rva` | CLI output/argument helpers (`format_*` return the line instead of printing it). |
@@ -219,13 +222,26 @@ let pdb = ensure_cached_pdb(&identity, &cache)?;
 let name = resolve_rva(&pdb, 0x17cf90, Some(&module_prefix_from_path("lsasrv.dll")))?;
 ```
 
+Resolving many addresses of one module (a tracer symbolizing stacks): load the PDB once and look addresses up in memory.
+
+```rust
+use std::path::Path;
+use symbol_finder::{pe_size_of_image, SymbolTable};
+
+let size = pe_size_of_image(Path::new(r"C:\Windows\System32\lsasrv.dll"))?; // module range = base..base + size
+let table = SymbolTable::load(&pdb)?; // `pdb` from ensure_cached_pdb above
+if let Some(hit) = table.lookup(0x17cf90) {
+    println!("{}+0x{:x}", hit.name, hit.displacement);
+}
+```
+
 ## How lookups work
 
 Symbols are read with the [`pdb`](https://crates.io/crates/pdb) crate. Name lookup scans the global symbol stream (public, procedure and data records) and then per-module symbols until a record with a type is found. A name matches if it is equal, equal after stripping a `module!` prefix, or if the undecorated base name of a C++ symbol equals the requested one.
 
 The undecorated base name is the `UnDecorateSymbolName(UNDNAME_NAME_ONLY)` spelling on every OS, so the same `--symbol` string matches on Windows and Linux: `std::basic_ios<char,std::char_traits<char> >::basic_ios<char,std::char_traits<char> >` (no `struct`/`class`/`union` inside template arguments, `enum` kept, `__ptr64` after 64-bit pointers, `__int64`, a space before a closing `>` and after a trailing `const`). On Windows this text comes from `dbghelp.dll`; elsewhere an equivalent renderer (`src/undecorate.rs`) walks the parse tree of the pure-Rust `msvc-demangler` crate. The renderer's expectations were captured from dbghelp, and the unit tests run the same table on both.
 
-Reverse lookup scans the same records and picks the nearest symbol at or below the RVA, preferring data over procedure over public records at the same address (aliases at one address resolve to the first record). A procedure's recorded length bounds it: an RVA at or past `start + length` is no longer a match for that procedure or for a public alias at its address, and the search falls back to the next symbol below. An RVA at or beyond the end of the image - the end of the last PDB section rounded up to a 4 KiB page, i.e. the PE `SizeOfImage`; 1 GiB if the PDB has no section headers - prints the `not found` form instead of a symbol with a huge displacement. Public and data records carry no length, so an RVA inside the image but past such a symbol still reports it with a displacement.
+Reverse lookup (`find_symbol_by_rva`, `resolve_rva`, the `--rva` CLI mode and `SymbolTable::lookup`) uses one selection implementation: it reads the public, procedure and data records and picks the nearest symbol at or below the RVA, preferring data over procedure over public records at the same address (aliases at one address resolve to the first record). A procedure's recorded length bounds it: an RVA at or past `start + length` is no longer a match for that procedure or for a public alias at its address, and the search falls back to the next symbol below. An RVA at or beyond the end of the image - the end of the last PDB section rounded up to a 4 KiB page, i.e. the PE `SizeOfImage`; 1 GiB if the PDB has no section headers - prints the `not found` form instead of a symbol with a huge displacement. Public and data records carry no length, so an RVA inside the image but past such a symbol still reports it with a displacement. `find_symbol_by_rva` re-reads the PDB each time; `SymbolTable` reads it once.
 
 Type names are reconstructed from the PDB type stream (pointers, modifiers, primitives, classes, unions, enums); when a symbol has no type record, the undecorated C++ signature (`UNDNAME_COMPLETE` spelling) is used instead.
 
