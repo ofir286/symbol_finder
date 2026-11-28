@@ -1,3 +1,4 @@
+use crate::error::DownloadError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -100,12 +101,34 @@ pub struct ModuleRecord {
     pub pdb: PdbIdentity,
 }
 
+/// One PDB that could not be downloaded. `Display` is `<pdb name> (<signature>): <error>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchFailure {
+    pub pdb: PdbIdentity,
+    pub error: DownloadError,
+}
+
+impl std::fmt::Display for PrefetchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}): {}",
+            self.pdb.pdb_name, self.pdb.signature, self.error
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrefetchReport {
     pub downloaded: usize,
     pub already_cached: usize,
+    /// Number of entries in `failures`.
     pub failed: usize,
-    pub failures: Vec<String>,
+    /// One entry per PDB whose download failed, with the typed error.
+    pub failures: Vec<PrefetchFailure>,
+    /// Set by `prefetch_pdbs_with_timeout` when the deadline passed before every PDB was
+    /// processed; the other fields then hold what had completed by that time.
+    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

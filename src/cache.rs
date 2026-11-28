@@ -1,3 +1,4 @@
+use crate::error::DownloadError;
 use crate::types::{default_cache_root, PdbIdentity, ResultCache, SignatureEntry, SymbolInfo};
 use std::fs;
 use std::io::{self, Write as _};
@@ -53,16 +54,15 @@ pub fn is_cached_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn ensure_cached_pdb(
-    pdb: &PdbIdentity,
-    cache_root: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+pub fn ensure_cached_pdb(pdb: &PdbIdentity, cache_root: &Path) -> Result<PathBuf, DownloadError> {
     let path = cached_pdb_path(pdb, cache_root);
     if is_cached_file(&path) {
         return Ok(path);
     }
 
-    let dir = path.parent().ok_or("invalid cache path")?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| DownloadError::Io("invalid cache path".to_string()))?;
     fs::create_dir_all(dir)?;
 
     let url = build_msdl_url(pdb);
@@ -95,19 +95,41 @@ fn http_client() -> reqwest::blocking::Client {
         .expect("http client")
 }
 
-pub fn download_to_file(
-    url: &str,
-    out_path: &Path,
-) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+/// Reader that remembers whether the wrapped reader (the HTTP body) failed, so a failed
+/// copy can be told apart from a failed write to the temp file.
+struct TrackedReader<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R: io::Read> io::Read for TrackedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn download_to_file(url: &str, out_path: &Path) -> Result<u64, DownloadError> {
     let client = http_client();
-    let mut resp = client
+    let resp = client
         .get(url)
         .header("Accept-Encoding", "identity")
         .send()?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()).into());
+        return Err(DownloadError::from_status(resp.status()));
     }
-    write_atomically(&mut resp, out_path)
+    let mut body = TrackedReader {
+        inner: resp,
+        failed: false,
+    };
+    write_atomically(&mut body, out_path).map_err(|error| match error {
+        // A failed body read is a network error, not a local one.
+        DownloadError::Io(message) if body.failed => DownloadError::Network(message),
+        other => other,
+    })
 }
 
 /// Per-process counter that keeps temp names unique between threads of one process.
@@ -116,10 +138,10 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Unique sibling of `out_path` (same directory, so the final rename stays on one
 /// filesystem): `<name>.<pid>.<counter>.tmp`. Two downloads of the same PDB, in this
 /// process or another, never share a temp file.
-fn unique_tmp_path(out_path: &Path) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+fn unique_tmp_path(out_path: &Path) -> Result<PathBuf, DownloadError> {
     let mut tmp_name = out_path
         .file_name()
-        .ok_or("invalid output path")?
+        .ok_or_else(|| DownloadError::Io("invalid output path".to_string()))?
         .to_os_string();
     tmp_name.push(format!(
         ".{}.{}.tmp",
@@ -165,21 +187,18 @@ fn remove_stale_tmp_files(out_path: &Path) {
 /// place. If the rename fails because a concurrent download already published a non-empty
 /// `out_path`, that counts as success (the content is identical by construction: same
 /// symbol-server URL). The temp file never outlives the call.
-fn write_atomically(
-    reader: &mut impl io::Read,
-    out_path: &Path,
-) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+fn write_atomically(reader: &mut impl io::Read, out_path: &Path) -> Result<u64, DownloadError> {
     remove_stale_tmp_files(out_path);
     let tmp_path = unique_tmp_path(out_path)?;
 
-    let result = (|| -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    let result = (|| -> Result<u64, DownloadError> {
         let mut file = fs::File::create(&tmp_path)?;
         let bytes = io::copy(reader, &mut file)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
         if bytes == 0 {
-            return Err("empty download".into());
+            return Err(DownloadError::Empty);
         }
         if let Err(e) = fs::rename(&tmp_path, out_path) {
             if !is_cached_file(out_path) {
