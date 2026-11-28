@@ -1,0 +1,33 @@
+[package]
+name = "symbol_finder"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Download PDBs from the Microsoft symbol server and resolve Windows symbols, RVAs and struct field offsets from PDB files or PE files with pure-Rust PDB parsing (DbgHelp is used only for C++ name undecoration on Windows). Runs on Windows and Linux."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ofir286/symbol_finder"
+keywords = ["pdb", "pe", "symbols", "windows", "symbol-server"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+
+[lib]
+name = "symbol_finder"
+path = "src/lib.rs"
+
+[[bin]]
+name = "symbol_finder"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+pdb = "0.8"
+# rustls (bundled webpki roots plus the platform's native roots) instead of
+# native-tls: no OpenSSL / system TLS development packages are needed on Linux.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "rustls-tls", "rustls-tls-native-roots"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+
+# Used for C++ name undecoration where dbghelp.dll is not available.
+[target.'cfg(not(windows))'.dependencies]
+msvc-demangler = "0.9"
